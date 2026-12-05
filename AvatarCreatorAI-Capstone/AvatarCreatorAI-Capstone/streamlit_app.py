@@ -1,6 +1,5 @@
 
 import io
-import random
 from datetime import datetime
 
 import streamlit as st
@@ -9,9 +8,9 @@ from PIL import Image, ImageOps
 from diffusers import StableDiffusionImg2ImgPipeline
 
 
-# --------------------------------------------------
+# ==================================================
 # PAGE CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 st.set_page_config(
     page_title="Avatar Creator AI",
@@ -21,9 +20,9 @@ st.set_page_config(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # PURPLE THEME
-# --------------------------------------------------
+# ==================================================
 
 st.markdown(
     """
@@ -113,49 +112,11 @@ st.markdown(
 )
 
 
-# --------------------------------------------------
-# MODEL CONFIGURATION
-# --------------------------------------------------
+# ==================================================
+# AVATAR STYLES
+# ==================================================
 
 MODEL_ID = "Lykon/dreamshaper-8"
-
-
-@st.cache_resource(show_spinner=False)
-def load_model():
-    """Load and cache the image-to-image model."""
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    if device == "cuda":
-        dtype = torch.float16
-    else:
-        dtype = torch.float32
-
-    pipe = StableDiffusionImg2ImgPipeline.from_pretrained(
-        MODEL_ID,
-        torch_dtype=dtype,
-        use_safetensors=True,
-    )
-
-    pipe = pipe.to(device)
-
-    # Reduce memory usage.
-    pipe.enable_attention_slicing()
-    pipe.enable_vae_slicing()
-
-    # Use full precision for VAE decoding to help prevent
-    # numerical problems that can produce dark images.
-    if device == "cuda":
-        pipe.vae.to(dtype=torch.float32)
-
-    pipe.set_progress_bar_config(disable=True)
-
-    return pipe, device
-
-
-# --------------------------------------------------
-# AVATAR STYLES
-# --------------------------------------------------
 
 AVATAR_STYLES = {
     "3D Cartoon": (
@@ -171,7 +132,7 @@ AVATAR_STYLES = {
         "detailed face, beautiful lighting, refined artistic finish"
     ),
     "Professional": (
-        "professional illustrated profile portrait, smart elegant appearance, "
+        "professional illustrated profile portrait, elegant appearance, "
         "clean background, soft studio lighting, polished digital artwork"
     ),
     "Fantasy": (
@@ -180,18 +141,16 @@ AVATAR_STYLES = {
     ),
 }
 
-
 NEGATIVE_PROMPT = (
     "black image, completely dark image, blank image, empty image, "
     "low quality, blurry, distorted face, deformed eyes, extra eyes, "
-    "extra fingers, duplicate face, poorly drawn face, artifacts, "
-    "text, watermark, oversaturated, unrealistic proportions"
+    "duplicate face, poorly drawn face, artifacts, text, watermark"
 )
 
 
-# --------------------------------------------------
-# SESSION STATE
-# --------------------------------------------------
+# ==================================================
+# SESSION STATE AND HISTORY FIX
+# ==================================================
 
 if "avatar_history" not in st.session_state:
     st.session_state.avatar_history = []
@@ -206,16 +165,68 @@ if "generation_id" not in st.session_state:
     st.session_state.generation_id = 0
 
 
+def normalize_history():
+    """Add missing fields to older history entries."""
+
+    normalized = []
+
+    for item in st.session_state.avatar_history:
+        if not isinstance(item, dict):
+            continue
+
+        # Skip invalid entries without an image.
+        if not isinstance(item.get("image"), Image.Image):
+            continue
+
+        item.setdefault("style", "AI Avatar")
+        item.setdefault("created", "Previous generation")
+
+        normalized.append(item)
+
+    st.session_state.avatar_history = normalized[:5]
+
+
+normalize_history()
+
+
 def reset_previous_avatar():
-    """Clear the old result when a new upload is selected."""
+    """Clear the previous result when a new photo is uploaded."""
 
     st.session_state.generated_avatar = None
     st.session_state.source_photo = None
 
 
-# --------------------------------------------------
+# ==================================================
+# LOAD AI MODEL
+# ==================================================
+
+@st.cache_resource(show_spinner=False)
+def load_model():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    dtype = torch.float16 if device == "cuda" else torch.float32
+
+    pipe = StableDiffusionImg2ImgPipeline.from_pretrained(
+        MODEL_ID,
+        torch_dtype=dtype,
+        use_safetensors=True,
+    )
+
+    pipe = pipe.to(device)
+
+    pipe.enable_attention_slicing()
+    pipe.enable_vae_slicing()
+    pipe.set_progress_bar_config(disable=True)
+
+    # Keep VAE and pipeline precision consistent.
+    # Do not force the VAE to float32 separately here.
+
+    return pipe, device
+
+
+# ==================================================
 # HEADER
-# --------------------------------------------------
+# ==================================================
 
 st.markdown(
     """
@@ -229,39 +240,37 @@ st.markdown(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # SIDEBAR
-# --------------------------------------------------
+# ==================================================
 
 with st.sidebar:
     st.markdown("## ✨ Avatar Studio")
     st.write("Create a personalized avatar from your photo.")
 
     st.markdown("---")
-
-    st.markdown("### Available styles")
+    st.markdown("### Available Styles")
 
     for style_name in AVATAR_STYLES:
         st.write(f"🎨 {style_name}")
 
     st.markdown("---")
-
-    st.markdown("### How to use")
+    st.markdown("### How to Use")
 
     st.write("1. Upload a clear photo.")
     st.write("2. Select an avatar style.")
-    st.write("3. Adjust the transformation strength.")
-    st.write("4. Generate and download your avatar.")
+    st.write("3. Adjust transformation strength.")
+    st.write("4. Generate your avatar.")
+    st.write("5. Download your result.")
 
     st.info(
-        "AI generation downloads model files and may take several minutes, "
-        "especially on CPU-only hosting."
+        "AI generation may take several minutes on CPU-only hosting."
     )
 
 
-# --------------------------------------------------
-# MAIN LAYOUT
-# --------------------------------------------------
+# ==================================================
+# UPLOAD AND CUSTOMIZATION
+# ==================================================
 
 left_col, right_col = st.columns([1, 1], gap="large")
 
@@ -275,6 +284,8 @@ with left_col:
         on_change=reset_previous_avatar,
     )
 
+    original_image = None
+
     if uploaded_file is not None:
         try:
             original_image = Image.open(uploaded_file)
@@ -285,54 +296,37 @@ with left_col:
 
             st.image(
                 original_image,
-                caption="Original photo",
+                caption="Original Photo",
                 use_container_width=True,
             )
 
             st.caption(
-                f"Image dimensions: {original_image.width} × "
+                f"Dimensions: {original_image.width} × "
                 f"{original_image.height} pixels"
             )
 
         except Exception as exc:
-            st.error(f"Could not open this image: {exc}")
-            original_image = None
-    else:
-        original_image = None
-        st.markdown(
-            """
-            <div class="panel">
-                <h3>Start with your photo</h3>
-                <p>Upload a clear, front-facing photo for best results.</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
+            st.error(f"Could not open the uploaded image: {exc}")
 
 with right_col:
     st.markdown("## 🪄 Customize Avatar")
 
     selected_style = st.selectbox(
-        "Choose avatar style",
+        "Choose Avatar Style",
         list(AVATAR_STYLES.keys()),
-        index=0,
     )
 
     strength = st.slider(
-        "Transformation strength",
+        "Transformation Strength",
         min_value=0.35,
         max_value=0.75,
         value=0.55,
         step=0.05,
-        help=(
-            "Lower values preserve more of the original photo. "
-            "Higher values allow more artistic changes."
-        ),
+        help="Higher values allow more artistic changes.",
     )
 
     steps = st.slider(
-        "AI quality steps",
+        "AI Generation Steps",
         min_value=15,
         max_value=30,
         value=20,
@@ -340,19 +334,18 @@ with right_col:
     )
 
     seed = st.number_input(
-        "Random seed",
+        "Random Seed",
         min_value=0,
         max_value=999999,
         value=42,
         step=1,
-        help="Use the same seed and settings to help reproduce a result.",
     )
 
     st.markdown(
         """
         <div class="panel">
-            <strong>Selected style</strong>
-            <p>Your photo will be transformed into a new artistic portrait.</p>
+            <strong>Personalize your result</strong>
+            <p>Select a style and generate an artistic portrait from your photo.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -365,12 +358,12 @@ with right_col:
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # GENERATE AVATAR
-# --------------------------------------------------
+# ==================================================
 
 if generate_button:
-    if uploaded_file is None or original_image is None:
+    if original_image is None:
         st.warning("Please upload a photo before generating your avatar.")
 
     else:
@@ -383,8 +376,6 @@ if generate_button:
             ):
                 pipe, device = load_model()
 
-                # Prepare a square input image.
-                # This prevents incompatible image dimensions.
                 input_image = ImageOps.fit(
                     original_image,
                     (512, 512),
@@ -394,14 +385,13 @@ if generate_button:
 
                 prompt = (
                     f"{AVATAR_STYLES[selected_style]}, "
-                    "portrait of the same person in the reference photo, "
+                    "portrait of the person in the reference photo, "
                     "recognizable facial features, detailed face, "
-                    "well-lit face, balanced exposure, "
-                    "bright soft lighting, clear visible eyes, "
-                    "high quality, clean composition"
+                    "well-lit face, bright soft lighting, "
+                    "clear visible eyes, high quality, "
+                    "balanced exposure, clean composition"
                 )
 
-                # Create a deterministic generator for the selected device.
                 generator = torch.Generator(
                     device=device
                 ).manual_seed(int(seed))
@@ -417,11 +407,9 @@ if generate_button:
                         generator=generator,
                     )
 
-                # Read the generated image.
                 generated_image = result.images[0].convert("RGB")
 
-                # Check the actual output rather than automatically
-                # discarding every image that has dark areas.
+                # Check for an almost-black image.
                 grayscale = generated_image.convert("L")
                 brightness = sum(grayscale.getdata()) / (
                     generated_image.width * generated_image.height
@@ -430,48 +418,53 @@ if generate_button:
                 if brightness < 5:
                     st.error(
                         "The model generated an almost-black image. "
-                        "The generation completed, but its output is invalid. "
-                        "Check model precision, installed package versions, "
-                        "and deployment resources."
+                        "The generation steps completed, but the output "
+                        "appears invalid. Check the model, VAE precision, "
+                        "package versions, and deployment resources."
                     )
+
                     st.image(
                         generated_image,
-                        caption="Almost-black model output",
+                        caption="Model output for troubleshooting",
                         use_container_width=True,
                     )
-                    st.stop()
 
-                # Save the generated result.
-                st.session_state.generated_avatar = generated_image
-                st.session_state.generation_id += 1
+                else:
+                    created_time = datetime.now().strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    )
 
-                st.session_state.avatar_history.insert(
-                    0,
-                    {
+                    st.session_state.generated_avatar = (
+                        generated_image.copy()
+                    )
+
+                    st.session_state.generation_id += 1
+
+                    new_entry = {
                         "image": generated_image.copy(),
                         "style": selected_style,
-                        "created": datetime.now().strftime(
-                            "%Y-%m-%d %H:%M:%S"
-                        ),
-                    },
-                )
+                        "created": created_time,
+                    }
 
-                st.session_state.avatar_history = (
-                    st.session_state.avatar_history[:5]
-                )
+                    st.session_state.avatar_history.insert(
+                        0,
+                        new_entry,
+                    )
 
-            st.success("Your avatar has been generated!")
+                    st.session_state.avatar_history = (
+                        st.session_state.avatar_history[:5]
+                    )
+
+                    st.success("Your avatar has been generated!")
 
         except Exception as exc:
-            st.error(
-                "Avatar generation failed. Review the details below."
-            )
+            st.error("Avatar generation failed.")
             st.exception(exc)
 
 
-# --------------------------------------------------
+# ==================================================
 # DISPLAY GENERATED AVATAR
-# --------------------------------------------------
+# ==================================================
 
 st.markdown("---")
 st.markdown("## 🖼️ Your Generated Avatar")
@@ -484,17 +477,16 @@ if generated_avatar is not None:
     with result_col:
         st.image(
             generated_avatar,
-            caption="Your AI-generated avatar",
+            caption="Your AI-Generated Avatar",
             use_container_width=True,
         )
 
     with details_col:
-        st.markdown("### Your result")
-        st.write("Your generated avatar is ready.")
+        st.markdown("### Your Result")
+        st.write("Your generated avatar is ready to download.")
 
         output_buffer = io.BytesIO()
         generated_avatar.save(output_buffer, format="PNG")
-        output_buffer.seek(0)
 
         st.download_button(
             label="⬇️ Download Avatar (PNG)",
@@ -505,53 +497,56 @@ if generated_avatar is not None:
         )
 
         st.write(f"**Style:** {selected_style}")
-        st.write(f"**Transformation strength:** {strength}")
-        st.write(f"**Generation steps:** {steps}")
+        st.write(f"**Strength:** {strength}")
+        st.write(f"**Generation Steps:** {steps}")
 
 else:
     st.info(
-        "Your avatar will appear here after you click "
-        "'Generate My Avatar'."
+        "Your avatar will appear here after you generate it."
     )
 
 
-# --------------------------------------------------
-# PREVIOUS GENERATIONS
-# --------------------------------------------------
+# ==================================================
+# RECENT AVATARS
+# ==================================================
 
 if st.session_state.avatar_history:
     st.markdown("---")
     st.markdown("## 🕘 Recent Avatars")
 
-    history_cols = st.columns(
-        min(len(st.session_state.avatar_history), 3)
-    )
+    history_count = len(st.session_state.avatar_history)
+    history_cols = st.columns(min(history_count, 3))
 
     for index, item in enumerate(st.session_state.avatar_history):
         with history_cols[index % len(history_cols)]:
-            st.image(
-                item["image"],
-                caption=f"{item['style']} · {item['created']}",
-                use_container_width=True,
-            )
+            # Use .get() so missing keys never cause KeyError.
+            style_name = item.get("style", "AI Avatar")
+            created_time = item.get("created", "Previous generation")
+            history_image = item.get("image")
 
-            history_buffer = io.BytesIO()
-            item["image"].save(history_buffer, format="PNG")
-            history_buffer.seek(0)
+            if isinstance(history_image, Image.Image):
+                st.image(
+                    history_image,
+                    caption=f"{style_name} · {created_time}",
+                    use_container_width=True,
+                )
 
-            st.download_button(
-                label="Download",
-                data=history_buffer.getvalue(),
-                file_name=f"avatar_{index + 1}.png",
-                mime="image/png",
-                key=f"history_download_{index}",
-                use_container_width=True,
-            )
+                history_buffer = io.BytesIO()
+                history_image.save(history_buffer, format="PNG")
+
+                st.download_button(
+                    label="⬇️ Download Avatar",
+                    data=history_buffer.getvalue(),
+                    file_name=f"avatar_{index + 1}.png",
+                    mime="image/png",
+                    key=f"history_download_{index}",
+                    use_container_width=True,
+                )
 
 
-# --------------------------------------------------
+# ==================================================
 # FOOTER
-# --------------------------------------------------
+# ==================================================
 
 st.markdown(
     """
