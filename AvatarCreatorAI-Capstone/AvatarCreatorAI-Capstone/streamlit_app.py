@@ -1,6 +1,5 @@
 
 import io
-import random
 from datetime import datetime
 
 import streamlit as st
@@ -39,12 +38,7 @@ st.markdown("""
 }
 
 .stApp {
-    background: linear-gradient(
-        135deg,
-        #faf7ff 0%,
-        #f2edff 48%,
-        #fff8ff 100%
-    );
+    background: linear-gradient(135deg, #faf7ff, #f2edff, #fff8ff);
     font-family: 'Inter', sans-serif;
     color: var(--text);
 }
@@ -69,19 +63,12 @@ st.markdown("""
 }
 
 .hero {
-    background: linear-gradient(
-        120deg,
-        #2e1065 0%,
-        #6d28d9 52%,
-        #a855f7 100%
-    );
+    background: linear-gradient(120deg, #2e1065, #6d28d9, #a855f7);
     padding: 38px 35px;
     border-radius: 26px;
     color: white;
     margin-bottom: 28px;
     box-shadow: 0 16px 38px rgba(91, 33, 182, 0.20);
-    position: relative;
-    overflow: hidden;
 }
 
 .hero h1 {
@@ -158,10 +145,6 @@ h1, h2, h3, h4 {
     color: #3b176e !important;
 }
 
-p, label, .stMarkdown {
-    color: #35264e;
-}
-
 .stButton > button {
     background: linear-gradient(100deg, #6d28d9, #9333ea);
     color: white !important;
@@ -177,7 +160,6 @@ p, label, .stMarkdown {
     background: linear-gradient(100deg, #5b21b6, #7e22ce);
     border: none;
     transform: translateY(-1px);
-    box-shadow: 0 8px 20px rgba(109, 40, 217, 0.28);
 }
 
 .stDownloadButton > button {
@@ -207,10 +189,6 @@ p, label, .stMarkdown {
     background: white;
     border-color: #ded0f7;
     border-radius: 11px;
-}
-
-.stSlider [data-baseweb="slider"] div[role="slider"] {
-    background: #7c3aed;
 }
 
 [data-testid="stFileUploader"] {
@@ -305,11 +283,10 @@ def load_model():
         dtype = torch.float32
         device = "cpu"
 
+    # Keep the model's default safety checker enabled.
     pipe = StableDiffusionImg2ImgPipeline.from_pretrained(
         model_id,
-        torch_dtype=dtype,
-        safety_checker=None,
-        requires_safety_checker=False
+        torch_dtype=dtype
     )
 
     pipe = pipe.to(device)
@@ -363,6 +340,12 @@ if "generated_avatar" not in st.session_state:
     st.session_state.generated_avatar = None
 
 if "source_image" not in st.session_state:
+    st.session_state.source_image = None
+
+
+def reset_previous_avatar():
+    """Clear an old result when a new upload is selected."""
+    st.session_state.generated_avatar = None
     st.session_state.source_image = None
 
 
@@ -420,11 +403,12 @@ feature_cols = st.columns(3)
 features = [
     ("📸", "Your Photo", "Start with an image you upload."),
     ("✨", "AI Transformation", "Explore different creative styles."),
-    ("⬇️", "Instant Download", "Save your avatar as a PNG.")
+    ("⬇️", "Instant Download", "Save your creation as a PNG.")
 ]
 
 for col, feature in zip(feature_cols, features):
     icon, title, description = feature
+
     with col:
         st.markdown(
             f"""
@@ -436,7 +420,6 @@ for col, feature in zip(feature_cols, features):
             """,
             unsafe_allow_html=True
         )
-
 
 st.markdown("---")
 
@@ -456,7 +439,9 @@ with left:
     uploaded_file = st.file_uploader(
         "Choose an image",
         type=["png", "jpg", "jpeg", "webp"],
-        help="Upload a clear portrait for avatar generation."
+        help="Upload a clear portrait for avatar generation.",
+        key="avatar_photo_uploader",
+        on_change=reset_previous_avatar
     )
 
     original_image = None
@@ -464,12 +449,6 @@ with left:
     if uploaded_file is not None:
         try:
             original_image = Image.open(uploaded_file).convert("RGB")
-            original_image = ImageOps.fit(
-                original_image,
-                (384, 384),
-                method=Image.Resampling.LANCZOS
-            )
-
             st.session_state.source_image = original_image.copy()
 
             st.image(
@@ -569,11 +548,22 @@ if generate_button:
 
     else:
         try:
+            # Clear any old avatar before starting another generation.
+            st.session_state.generated_avatar = None
+
             with st.spinner(
                 "Loading the AI model and creating your avatar... "
                 "The first run can take several minutes."
             ):
                 pipe, device = load_model()
+
+                # Keep the original photo for preview.
+                # Use a square copy as the AI model input.
+                model_image = ImageOps.fit(
+                    original_image,
+                    (384, 384),
+                    method=Image.Resampling.LANCZOS
+                )
 
                 prompt = (
                     STYLE_PROMPTS[selected_style]
@@ -601,7 +591,7 @@ if generate_button:
                     result = pipe(
                         prompt=prompt,
                         negative_prompt=negative_prompt,
-                        image=original_image,
+                        image=model_image,
                         strength=float(strength),
                         guidance_scale=7.0,
                         num_inference_steps=int(steps),
@@ -610,19 +600,22 @@ if generate_button:
 
                 avatar = result.images[0].convert("RGB")
 
-                # Reject an almost-black result rather than displaying it.
+                # Reject only a nearly completely black output.
+                # Dark artwork should otherwise remain valid.
                 stats = avatar.resize((32, 32))
                 pixels = list(stats.getdata())
+
                 average_brightness = (
                     sum(sum(pixel) / 3 for pixel in pixels)
                     / len(pixels)
                 )
 
-                if average_brightness < 8:
+                if average_brightness < 2:
                     st.error(
                         "The AI returned an almost-black image. "
-                        "Please try again with a different seed or settings."
+                        "Please try another seed or settings."
                     )
+
                 else:
                     st.session_state.generated_avatar = avatar.copy()
 
@@ -703,9 +696,7 @@ if avatar is not None:
         use_container_width=True
     )
 
-    st.caption(
-        "Your avatar is provided as a high-quality PNG image."
-    )
+    st.caption("Your avatar is provided as a high-quality PNG image.")
 
 
 # =========================================================
@@ -724,9 +715,7 @@ if st.session_state.avatar_history:
         min(3, len(st.session_state.avatar_history))
     )
 
-    for index, item in enumerate(
-        st.session_state.avatar_history
-    ):
+    for index, item in enumerate(st.session_state.avatar_history):
         with history_cols[index % len(history_cols)]:
             st.image(
                 item["image"],
