@@ -1,12 +1,12 @@
 
 import io
+import os
 from datetime import datetime
 
 import streamlit as st
 import torch
 from PIL import Image, ImageOps
 from diffusers import StableDiffusionImg2ImgPipeline
-
 
 # =========================================================
 # PAGE CONFIGURATION
@@ -16,240 +16,246 @@ st.set_page_config(
     page_title="Avatar Creator AI",
     page_icon="🎨",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
+MODEL_ID = os.getenv(
+    "AVATAR_MODEL_ID",
+    "Lykon/dreamshaper-8",
+)
+
+IMAGE_SIZE = 384
 
 # =========================================================
-# PREMIUM PURPLE THEME
+# AVATAR STYLES
+# =========================================================
+
+STYLES = {
+    "3D Cartoon": (
+        "high quality 3D cartoon portrait of the person in the "
+        "reference photograph, recognizable facial features, "
+        "expressive eyes, smooth 3D character rendering, "
+        "detailed face, professional character design"
+    ),
+    "Anime": (
+        "anime portrait of the person in the reference photograph, "
+        "recognizable facial features and hairstyle, expressive "
+        "anime eyes, clean line art, detailed anime illustration"
+    ),
+    "Digital Art": (
+        "stylized digital art portrait of the person in the "
+        "reference photograph, recognizable facial features, "
+        "detailed illustration, vibrant artistic colors"
+    ),
+    "Professional": (
+        "professional illustrated portrait of the person in the "
+        "reference photograph, recognizable facial features, "
+        "smart casual clothing, clean studio background, "
+        "soft professional lighting"
+    ),
+    "Fantasy": (
+        "fantasy character portrait of the person in the "
+        "reference photograph, recognizable facial features, "
+        "elegant fantasy clothing, cinematic lighting, "
+        "detailed fantasy character art"
+    ),
+}
+
+NEGATIVE_PROMPT = (
+    "blurry, low quality, distorted face, malformed eyes, "
+    "duplicate face, deformed features, bad anatomy, extra limbs, "
+    "text, watermark, logo, cropped head, poorly lit face"
+)
+
+# =========================================================
+# SESSION STATE
+# =========================================================
+
+DEFAULTS = {
+    "generated_avatar": None,
+    "original_photo": None,
+    "selected_style": None,
+    "generation_time": None,
+    "avatar_history": [],
+}
+
+for key, value in DEFAULTS.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+# =========================================================
+# LOAD MODEL
+# The model is cached between Streamlit reruns.
+# Float32 is used to avoid half-precision decoding issues.
+# =========================================================
+
+@st.cache_resource(show_spinner=False)
+def load_model():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    pipe = StableDiffusionImg2ImgPipeline.from_pretrained(
+        MODEL_ID,
+        torch_dtype=torch.float32,
+        use_safetensors=True,
+    )
+
+    pipe = pipe.to(device)
+
+    # Keep VAE calculations in float32.
+    pipe.vae.to(dtype=torch.float32)
+    pipe.vae.config.force_upcast = True
+
+    try:
+        pipe.enable_attention_slicing()
+        pipe.enable_vae_slicing()
+    except Exception:
+        pass
+
+    pipe.set_progress_bar_config(disable=True)
+
+    return pipe, device
+
+# =========================================================
+# PREPARE PHOTO
+# =========================================================
+
+def prepare_photo(uploaded_file):
+    photo = Image.open(uploaded_file)
+    photo = ImageOps.exif_transpose(photo).convert("RGB")
+
+    width, height = photo.size
+    side = min(width, height)
+
+    left = (width - side) // 2
+    top = (height - side) // 2
+
+    photo = photo.crop(
+        (left, top, left + side, top + side)
+    )
+
+    photo = photo.resize(
+        (IMAGE_SIZE, IMAGE_SIZE),
+        Image.Resampling.LANCZOS,
+    )
+
+    return photo
+
+
+def image_to_bytes(image):
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def image_is_black(image):
+    grayscale = image.convert("L")
+    minimum, maximum = grayscale.getextrema()
+
+    # Treat a uniformly near-black image as a failed result.
+    return maximum < 8
+
+# =========================================================
+# GENERATE AI AVATAR
+# =========================================================
+
+def generate_avatar(
+    original_image,
+    style,
+    extra_details,
+    strength,
+    steps,
+    seed,
+):
+    pipe, device = load_model()
+
+    prompt = STYLES[style]
+
+    if extra_details.strip():
+        prompt += ", " + extra_details.strip()
+
+    prompt += (
+        ", centered head and shoulders portrait, "
+        "clearly visible face, natural bright lighting, "
+        "detailed eyes, vibrant colors, clean composition, "
+        "high quality digital artwork"
+    )
+
+    image = original_image.convert("RGB").resize(
+        (IMAGE_SIZE, IMAGE_SIZE),
+        Image.Resampling.LANCZOS,
+    )
+
+    generator = torch.Generator(
+        device=device
+    ).manual_seed(int(seed))
+
+    with torch.inference_mode():
+        result = pipe(
+            prompt=prompt,
+            negative_prompt=NEGATIVE_PROMPT,
+            image=image,
+            strength=float(strength),
+            guidance_scale=5.0,
+            num_inference_steps=int(steps),
+            generator=generator,
+        )
+
+    avatar = result.images[0].convert("RGB")
+
+    if image_is_black(avatar):
+        raise RuntimeError(
+            "The model returned an almost-black image. "
+            "Check the model files and installed PyTorch and "
+            "Diffusers versions. Restart the app and try again."
+        )
+
+    return avatar
+
+# =========================================================
+# THEME
 # =========================================================
 
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-
-:root {
-    --purple: #7c3aed;
-    --purple-dark: #5b21b6;
-    --purple-light: #ede9fe;
-    --text: #24163f;
-    --muted: #756b8a;
-    --border: #e7defa;
-}
-
 .stApp {
-    background: linear-gradient(135deg, #faf7ff, #f2edff, #fff8ff);
-    font-family: 'Inter', sans-serif;
-    color: var(--text);
-}
-
-[data-testid="stHeader"] {
-    background: rgba(250, 247, 255, 0.9);
-}
-
-[data-testid="stSidebar"] {
-    background: linear-gradient(180deg, #f0e9ff, #faf7ff);
-    border-right: 1px solid #e3d7fb;
-}
-
-[data-testid="stSidebar"] * {
-    color: #34205e;
-}
-
-.main .block-container {
-    max-width: 1250px;
-    padding-top: 1.7rem;
-    padding-bottom: 3rem;
+    background: linear-gradient(
+        135deg, #f5f3ff, #eff6ff, #fff1f2
+    );
 }
 
 .hero {
-    background: linear-gradient(120deg, #2e1065, #6d28d9, #a855f7);
-    padding: 38px 35px;
-    border-radius: 26px;
+    padding: 28px;
+    border-radius: 22px;
+    background: linear-gradient(
+        120deg, #312e81, #7c3aed, #be185d
+    );
     color: white;
-    margin-bottom: 28px;
-    box-shadow: 0 16px 38px rgba(91, 33, 182, 0.20);
+    margin-bottom: 22px;
 }
 
 .hero h1 {
-    color: white !important;
-    font-size: 39px;
-    font-weight: 800;
-    margin: 0 0 12px 0;
-    letter-spacing: -1.3px;
+    color: white;
+    font-size: 2.3rem;
 }
 
 .hero p {
-    color: #ede9fe !important;
-    font-size: 16px;
-    line-height: 1.7;
-    margin: 0;
-    max-width: 690px;
+    color: #f3e8ff;
+    font-size: 1.05rem;
 }
 
-.hero-tag {
-    display: inline-block;
-    padding: 7px 13px;
-    border-radius: 30px;
-    background: rgba(255,255,255,0.15);
-    border: 1px solid rgba(255,255,255,0.25);
-    color: white;
-    font-size: 12px;
-    font-weight: 700;
-    margin-bottom: 16px;
+div[data-testid="stVerticalBlockBorderWrapper"] {
+    background: rgba(255, 255, 255, 0.96);
+    border-radius: 18px;
 }
 
-.section-title {
-    color: #3b176e;
-    font-size: 21px;
-    font-weight: 800;
-    margin: 5px 0 15px 0;
-}
-
-.info-card {
-    background: rgba(255,255,255,0.92);
-    border: 1px solid var(--border);
-    border-radius: 20px;
-    padding: 20px;
-    box-shadow: 0 6px 20px rgba(91, 33, 182, 0.06);
-    margin-bottom: 18px;
-}
-
-.feature-card {
-    background: white;
-    border: 1px solid #e7defa;
-    border-radius: 17px;
-    padding: 17px;
-    min-height: 105px;
-}
-
-.feature-icon {
-    font-size: 25px;
-    margin-bottom: 8px;
-}
-
-.feature-title {
-    font-weight: 800;
-    color: #4c1d95;
-    font-size: 14px;
-}
-
-.feature-description {
-    color: #786b91;
-    font-size: 12px;
-    margin-top: 5px;
-    line-height: 1.5;
-}
-
-h1, h2, h3, h4 {
-    color: #3b176e !important;
-}
-
-.stButton > button {
-    background: linear-gradient(100deg, #6d28d9, #9333ea);
-    color: white !important;
-    border: none;
-    border-radius: 13px;
-    min-height: 48px;
-    font-weight: 700;
-    box-shadow: 0 5px 14px rgba(109, 40, 217, 0.20);
-    transition: all 0.2s ease;
-}
-
-.stButton > button:hover {
-    background: linear-gradient(100deg, #5b21b6, #7e22ce);
-    border: none;
-    transform: translateY(-1px);
-}
-
+.stButton > button,
 .stDownloadButton > button {
-    background: #f3e8ff;
-    color: #6b21a8 !important;
-    border: 1px solid #d8b4fe;
-    border-radius: 12px;
-    min-height: 45px;
-    font-weight: 700;
-}
-
-.stDownloadButton > button:hover {
-    background: #e9d5ff;
-    border-color: #a855f7;
-}
-
-.stTextInput input,
-.stTextArea textarea,
-.stNumberInput input {
-    background: white !important;
-    border: 1px solid #ded0f7 !important;
-    border-radius: 11px !important;
-    color: #24163f !important;
-}
-
-.stSelectbox div[data-baseweb="select"] > div {
-    background: white;
-    border-color: #ded0f7;
-    border-radius: 11px;
-}
-
-[data-testid="stFileUploader"] {
-    background: #faf7ff;
-    border: 1.5px dashed #b69ae9;
-    border-radius: 15px;
-    padding: 12px;
-}
-
-[data-testid="stFileUploader"] section {
-    background: transparent;
-}
-
-[data-testid="stImage"] img {
-    border-radius: 16px;
-}
-
-hr {
-    border-color: #e8def9;
-}
-
-.small-note {
-    color: #7c6b94;
-    font-size: 12px;
-    line-height: 1.6;
-}
-
-.success-banner {
-    background: #f0fdf4;
-    border: 1px solid #bbf7d0;
-    color: #166534;
-    border-radius: 12px;
-    padding: 13px 16px;
+    min-height: 44px;
+    border-radius: 10px;
     font-weight: 600;
-    margin: 10px 0 16px 0;
-}
-
-.footer {
-    text-align: center;
-    color: #897b9f;
-    font-size: 12px;
-    padding: 28px 0 8px 0;
-}
-
-@media (max-width: 700px) {
-    .hero {
-        padding: 26px 21px;
-    }
-
-    .hero h1 {
-        font-size: 29px;
-    }
-
-    .main .block-container {
-        padding-left: 1rem;
-        padding-right: 1rem;
-    }
 }
 </style>
 """, unsafe_allow_html=True)
-
 
 # =========================================================
 # HEADER
@@ -257,495 +263,249 @@ hr {
 
 st.markdown("""
 <div class="hero">
-    <div class="hero-tag">✦ AI-POWERED CREATIVE STUDIO</div>
     <h1>🎨 Avatar Creator AI</h1>
     <p>
-        Transform your photo into a beautiful AI avatar.
-        Explore artistic styles, personalize your results,
-        and download your creation in a few simple steps.
+        Transform your photo into an AI-generated character.
+        Upload, customize, generate, and download.
     </p>
 </div>
 """, unsafe_allow_html=True)
 
-
 # =========================================================
-# LOAD AI MODEL
-# =========================================================
-
-@st.cache_resource(show_spinner=False)
-def load_model():
-    model_id = "Lykon/dreamshaper-8"
-
-    if torch.cuda.is_available():
-        dtype = torch.float16
-        device = "cuda"
-    else:
-        dtype = torch.float32
-        device = "cpu"
-
-    # Keep the model's default safety checker enabled.
-    pipe = StableDiffusionImg2ImgPipeline.from_pretrained(
-        model_id,
-        torch_dtype=dtype
-    )
-
-    pipe = pipe.to(device)
-    pipe.enable_attention_slicing()
-    pipe.enable_vae_slicing()
-
-    return pipe, device
-
-
-# =========================================================
-# STYLE PROMPTS
+# MAIN LAYOUT
 # =========================================================
 
-STYLE_PROMPTS = {
-    "3D Cartoon": (
-        "beautiful 3D cartoon avatar, polished animated character, "
-        "expressive eyes, smooth detailed skin, professional 3D render, "
-        "soft cinematic lighting, vibrant colors, high quality portrait"
-    ),
-    "Anime": (
-        "beautiful anime portrait, detailed anime illustration, "
-        "expressive eyes, clean line art, vibrant colors, "
-        "soft shading, polished anime character design"
-    ),
-    "Digital Art": (
-        "high quality digital art portrait, detailed artistic rendering, "
-        "beautiful lighting, refined colors, professional digital painting, "
-        "clean background, detailed face"
-    ),
-    "Professional": (
-        "professional stylized portrait, elegant modern illustration, "
-        "studio lighting, refined appearance, clean composition, "
-        "subtle colors, premium digital portrait"
-    ),
-    "Fantasy": (
-        "magical fantasy character portrait, enchanting atmosphere, "
-        "beautiful cinematic lighting, luminous details, artistic colors, "
-        "fantasy illustration, intricate details"
-    )
-}
-
+left, right = st.columns(
+    [1, 1.15],
+    gap="large",
+)
 
 # =========================================================
-# SESSION STATE
+# LEFT PANEL
 # =========================================================
-
-if "avatar_history" not in st.session_state:
-    st.session_state.avatar_history = []
-
-if "generated_avatar" not in st.session_state:
-    st.session_state.generated_avatar = None
-
-if "source_image" not in st.session_state:
-    st.session_state.source_image = None
-
-
-def reset_previous_avatar():
-    """Clear an old result when a new upload is selected."""
-    st.session_state.generated_avatar = None
-    st.session_state.source_image = None
-
-
-# =========================================================
-# SIDEBAR
-# =========================================================
-
-with st.sidebar:
-    st.markdown("## ✨ Creative Studio")
-    st.caption("Your personal AI avatar workspace")
-
-    st.markdown("---")
-
-    st.markdown("### 🪄 How it works")
-    st.markdown(
-        "1. Upload your photo\n\n"
-        "2. Choose an art style\n\n"
-        "3. Customize the result\n\n"
-        "4. Generate your avatar\n\n"
-        "5. Download your image"
-    )
-
-    st.markdown("---")
-
-    st.markdown("### 🎨 Available styles")
-    st.markdown(
-        "- 🧸 3D Cartoon\n"
-        "- 🌸 Anime\n"
-        "- 🖌️ Digital Art\n"
-        "- 💼 Professional\n"
-        "- 🧙 Fantasy"
-    )
-
-    st.markdown("---")
-
-    st.markdown("### 💡 Tips")
-    st.markdown(
-        "Use a clear, well-lit photo with your face visible "
-        "for the best results."
-    )
-
-    st.markdown(
-        '<p class="small-note">Model: DreamShaper 8<br>'
-        'Generation runs on the app server.</p>',
-        unsafe_allow_html=True
-    )
-
-
-# =========================================================
-# FEATURE CARDS
-# =========================================================
-
-feature_cols = st.columns(3)
-
-features = [
-    ("📸", "Your Photo", "Start with an image you upload."),
-    ("✨", "AI Transformation", "Explore different creative styles."),
-    ("⬇️", "Instant Download", "Save your creation as a PNG.")
-]
-
-for col, feature in zip(feature_cols, features):
-    icon, title, description = feature
-
-    with col:
-        st.markdown(
-            f"""
-            <div class="feature-card">
-                <div class="feature-icon">{icon}</div>
-                <div class="feature-title">{title}</div>
-                <div class="feature-description">{description}</div>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-
-st.markdown("---")
-
-
-# =========================================================
-# MAIN WORKSPACE
-# =========================================================
-
-left, right = st.columns([1, 1], gap="large")
 
 with left:
-    st.markdown(
-        '<div class="section-title">📤 Upload Your Photo</div>',
-        unsafe_allow_html=True
-    )
+    with st.container(border=True):
+        st.subheader("① Upload your photo")
 
-    uploaded_file = st.file_uploader(
-        "Choose an image",
-        type=["png", "jpg", "jpeg", "webp"],
-        help="Upload a clear portrait for avatar generation.",
-        key="avatar_photo_uploader",
-        on_change=reset_previous_avatar
-    )
+        uploaded_file = st.file_uploader(
+            "Choose your photograph",
+            type=["jpg", "jpeg", "png"],
+            help="Choose a clear photograph with one visible face.",
+        )
 
-    original_image = None
+        original_image = None
 
-    if uploaded_file is not None:
-        try:
-            original_image = Image.open(uploaded_file).convert("RGB")
-            st.session_state.source_image = original_image.copy()
+        if uploaded_file is not None:
+            try:
+                original_image = prepare_photo(uploaded_file)
 
-            st.image(
-                original_image,
-                caption="Your uploaded photo",
-                use_container_width=True
+                st.image(
+                    original_image,
+                    caption="Your original photo",
+                    use_container_width=True,
+                )
+
+            except Exception as error:
+                st.error(f"Could not read photo: {error}")
+
+        st.divider()
+        st.subheader("② Customize your avatar")
+
+        style = st.selectbox(
+            "Choose avatar style",
+            list(STYLES.keys()),
+        )
+
+        extra_details = st.text_input(
+            "Additional details (optional)",
+            placeholder="Example: blue hoodie, purple background",
+        )
+
+        strength = st.slider(
+            "Transformation strength",
+            min_value=0.45,
+            max_value=0.85,
+            value=0.65,
+            step=0.05,
+            help=(
+                "Higher values change the photo more, "
+                "but may reduce resemblance."
+            ),
+        )
+
+        steps = st.slider(
+            "AI generation steps",
+            min_value=5,
+            max_value=20,
+            value=10,
+            step=1,
+            help="Fewer steps are generally faster.",
+        )
+
+        seed = st.number_input(
+            "Random seed",
+            min_value=0,
+            max_value=2147483647,
+            value=42,
+            step=1,
+        )
+
+        generate_button = st.button(
+            "✨ Generate AI Avatar",
+            type="primary",
+            use_container_width=True,
+            disabled=original_image is None,
+        )
+
+        st.caption(
+            "Uses a local model after download. "
+            "No Hugging Face API token is required."
+        )
+
+# =========================================================
+# GENERATION ACTION
+# =========================================================
+
+if generate_button and original_image is not None:
+    try:
+        with st.spinner(
+            "Loading the AI model if needed and generating your avatar..."
+        ):
+            generated_image = generate_avatar(
+                original_image=original_image,
+                style=style,
+                extra_details=extra_details,
+                strength=strength,
+                steps=steps,
+                seed=int(seed),
+            )
+
+            generated_bytes = image_to_bytes(generated_image)
+            original_bytes = image_to_bytes(original_image)
+
+            st.session_state.generated_avatar = generated_bytes
+            st.session_state.original_photo = original_bytes
+            st.session_state.selected_style = style
+            st.session_state.generation_time = (
+                datetime.now().strftime("%d-%m-%Y %H:%M:%S")
+            )
+
+            st.session_state.avatar_history.insert(
+                0,
+                {
+                    "image": generated_bytes,
+                    "style": style,
+                    "seed": int(seed),
+                },
+            )
+
+            st.session_state.avatar_history = (
+                st.session_state.avatar_history[:8]
+            )
+
+        st.success("Your AI avatar has been generated!")
+
+    except Exception as error:
+        st.session_state.generated_avatar = None
+
+        st.error("AI generation failed.")
+        st.write(
+            "The model could not produce a valid avatar. "
+            "Check the error details below."
+        )
+        st.code(str(error))
+
+# =========================================================
+# RIGHT PANEL
+# =========================================================
+
+with right:
+    with st.container(border=True):
+        st.subheader("③ Your generated avatar")
+
+        generated_bytes = st.session_state.generated_avatar
+
+        if generated_bytes:
+            original_col, avatar_col = st.columns(2)
+
+            with original_col:
+                st.image(
+                    st.session_state.original_photo,
+                    caption="Original photo",
+                    use_container_width=True,
+                )
+
+            with avatar_col:
+                st.image(
+                    generated_bytes,
+                    caption="AI-generated avatar",
+                    use_container_width=True,
+                )
+
+            st.success(
+                f"Generated style: {st.session_state.selected_style}"
             )
 
             st.caption(
-                f"Image size: {original_image.width} × "
-                f"{original_image.height} pixels"
+                f"Created: {st.session_state.generation_time}"
             )
 
-        except Exception as error:
-            st.error(f"Could not open this image: {error}")
+            st.download_button(
+                "⬇️ Download AI Avatar",
+                data=generated_bytes,
+                file_name="my_ai_avatar.png",
+                mime="image/png",
+                use_container_width=True,
+            )
 
-    else:
-        st.markdown(
-            """
-            <div class="info-card">
-                <div style="font-size:36px;text-align:center;">🖼️</div>
-                <h4 style="text-align:center;">Your photo goes here</h4>
-                <p style="text-align:center;color:#786b91;">
-                    Upload a portrait using the box above to get started.
-                </p>
+        else:
+            st.markdown("""
+            <div style="
+                min-height:330px;
+                border-radius:16px;
+                background:linear-gradient(145deg,#e0e7ff,#ffffff);
+                border:1px solid #d9e0ec;
+                display:flex;
+                align-items:center;
+                justify-content:center;
+                text-align:center;
+                padding:25px;
+            ">
+                <div>
+                    <div style="font-size:4rem;color:#7c3aed;">✦</div>
+                    <h3>Your avatar awaits</h3>
+                    <p>
+                        Upload your photo, choose a style,
+                        and click Generate AI Avatar.
+                    </p>
+                </div>
             </div>
-            """,
-            unsafe_allow_html=True
-        )
-
-
-with right:
-    st.markdown(
-        '<div class="section-title">🎨 Customize Your Avatar</div>',
-        unsafe_allow_html=True
-    )
-
-    selected_style = st.selectbox(
-        "Choose your avatar style",
-        [
-            "3D Cartoon",
-            "Anime",
-            "Digital Art",
-            "Professional",
-            "Fantasy"
-        ]
-    )
-
-    extra_details = st.text_area(
-        "Additional details (optional)",
-        placeholder="Example: purple background, smiling, soft lighting...",
-        height=100,
-        max_chars=250
-    )
-
-    strength = st.slider(
-        "Artistic transformation",
-        min_value=0.25,
-        max_value=0.75,
-        value=0.45,
-        step=0.05,
-        help="Lower values preserve more of the original photo."
-    )
-
-    steps = st.slider(
-        "Generation quality",
-        min_value=10,
-        max_value=30,
-        value=20,
-        step=5,
-        help="More steps may improve detail but take longer."
-    )
-
-    seed = st.number_input(
-        "Random seed",
-        min_value=0,
-        max_value=9999999,
-        value=42,
-        step=1,
-        help="Use the same seed and settings to help reproduce a result."
-    )
-
-    generate_button = st.button(
-        "✨ Generate My AI Avatar",
-        use_container_width=True,
-        type="primary"
-    )
-
-
-# =========================================================
-# GENERATE AVATAR
-# =========================================================
-
-if generate_button:
-    if original_image is None:
-        st.warning("Please upload a photo before generating your avatar.")
-
-    else:
-        try:
-            # Clear any old avatar before starting another generation.
-            st.session_state.generated_avatar = None
-
-            with st.spinner(
-                "Loading the AI model and creating your avatar... "
-                "The first run can take several minutes."
-            ):
-                pipe, device = load_model()
-
-                # Keep the original photo for preview.
-                # Use a square copy as the AI model input.
-                model_image = ImageOps.fit(
-                    original_image,
-                    (384, 384),
-                    method=Image.Resampling.LANCZOS
-                )
-
-                prompt = (
-                    STYLE_PROMPTS[selected_style]
-                    + ", centered head and shoulders portrait, "
-                    "preserve the original person's identity, "
-                    "preserve recognizable facial features, "
-                    "natural facial proportions, clean composition, "
-                    "high quality, detailed face"
-                )
-
-                if extra_details.strip():
-                    prompt += ", " + extra_details.strip()
-
-                negative_prompt = (
-                    "blurry, low quality, distorted face, malformed eyes, "
-                    "extra fingers, extra limbs, duplicate face, "
-                    "deformed features, text, watermark, cropped head"
-                )
-
-                generator = torch.Generator(
-                    device=device
-                ).manual_seed(int(seed))
-
-                with torch.inference_mode():
-                    result = pipe(
-                        prompt=prompt,
-                        negative_prompt=negative_prompt,
-                        image=model_image,
-                        strength=float(strength),
-                        guidance_scale=7.0,
-                        num_inference_steps=int(steps),
-                        generator=generator
-                    )
-
-                avatar = result.images[0].convert("RGB")
-
-                # Reject only a nearly completely black output.
-                # Dark artwork should otherwise remain valid.
-                stats = avatar.resize((32, 32))
-                pixels = list(stats.getdata())
-
-                average_brightness = (
-                    sum(sum(pixel) / 3 for pixel in pixels)
-                    / len(pixels)
-                )
-
-                if average_brightness < 2:
-                    st.error(
-                        "The AI returned an almost-black image. "
-                        "Please try another seed or settings."
-                    )
-
-                else:
-                    st.session_state.generated_avatar = avatar.copy()
-
-                    st.session_state.avatar_history.insert(
-                        0,
-                        {
-                            "image": avatar.copy(),
-                            "style": selected_style,
-                            "created": datetime.now().strftime(
-                                "%d %b %Y, %I:%M %p"
-                            )
-                        }
-                    )
-
-                    st.session_state.avatar_history = (
-                        st.session_state.avatar_history[:5]
-                    )
-
-                    st.success("Your AI avatar has been generated!")
-
-        except Exception as error:
-            st.error(
-                "Avatar generation failed. Please check the error details "
-                "below and try again."
-            )
-            st.exception(error)
-
-
-# =========================================================
-# AVATAR RESULT AND DOWNLOAD
-# =========================================================
-
-avatar = st.session_state.generated_avatar
-
-if avatar is not None:
-    st.markdown("---")
-
-    st.markdown(
-        '<div class="section-title">💜 Your AI Creation</div>',
-        unsafe_allow_html=True
-    )
-
-    st.markdown(
-        '<div class="success-banner">'
-        '✓ Your avatar is ready! Preview it and download your image below.'
-        '</div>',
-        unsafe_allow_html=True
-    )
-
-    original_col, avatar_col = st.columns(2, gap="large")
-
-    with original_col:
-        st.markdown("#### 📷 Original Photo")
-
-        if st.session_state.source_image is not None:
-            st.image(
-                st.session_state.source_image,
-                use_container_width=True
-            )
-
-    with avatar_col:
-        st.markdown("#### ✨ Generated Avatar")
-
-        st.image(
-            avatar,
-            use_container_width=True
-        )
-
-    image_buffer = io.BytesIO()
-    avatar.save(image_buffer, format="PNG")
-    image_bytes = image_buffer.getvalue()
-
-    st.download_button(
-        label="⬇️ Download Your Avatar (PNG)",
-        data=image_bytes,
-        file_name="my_ai_avatar.png",
-        mime="image/png",
-        use_container_width=True
-    )
-
-    st.caption("Your avatar is provided as a high-quality PNG image.")
-
+            """, unsafe_allow_html=True)
 
 # =========================================================
 # RECENT AVATARS
 # =========================================================
 
-if st.session_state.avatar_history:
-    st.markdown("---")
+st.divider()
+st.subheader("🖼️ Recently generated avatars")
 
-    st.markdown(
-        '<div class="section-title">🕘 Recent Creations</div>',
-        unsafe_allow_html=True
-    )
+history = st.session_state.avatar_history
 
-    history_cols = st.columns(
-        min(3, len(st.session_state.avatar_history))
-    )
+if history:
+    columns = st.columns(min(4, len(history)))
 
-    for index, item in enumerate(st.session_state.avatar_history):
-        with history_cols[index % len(history_cols)]:
+    for index, item in enumerate(history[:4]):
+        with columns[index]:
             st.image(
                 item["image"],
-                use_container_width=True
+                caption=f"{item['style']} · Seed {item['seed']}",
+                use_container_width=True,
             )
+else:
+    st.caption(
+        "Your generated avatars will appear here during this session."
+    )
 
-            st.markdown(f"**{item['style']}**")
-            st.caption(item["created"])
-
-            history_buffer = io.BytesIO()
-            item["image"].save(history_buffer, format="PNG")
-
-            st.download_button(
-                label="Download",
-                data=history_buffer.getvalue(),
-                file_name=f"avatar_{index + 1}.png",
-                mime="image/png",
-                key=f"history_download_{index}"
-            )
-
-
-# =========================================================
-# FOOTER
-# =========================================================
-
-st.markdown("""
-<div class="footer">
-    <div style="font-size:20px;margin-bottom:8px;">✦</div>
-    <strong>Avatar Creator AI</strong><br>
-    Create • Transform • Express Yourself<br><br>
-    <span>Made with Streamlit and Stable Diffusion</span>
-</div>
-""", unsafe_allow_html=True)
+st.markdown("---")
+st.caption("AVATAR CREATOR AI · LOCAL IMAGE-TO-IMAGE DIFFUSION")
