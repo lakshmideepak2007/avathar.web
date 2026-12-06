@@ -4,7 +4,7 @@ from datetime import datetime
 
 import streamlit as st
 import torch
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageStat
 from diffusers import StableDiffusionImg2ImgPipeline
 
 
@@ -54,7 +54,6 @@ st.markdown(
     .hero h1 {
         color: white;
         font-size: 38px;
-        margin-bottom: 8px;
     }
 
     .hero p {
@@ -113,98 +112,114 @@ st.markdown(
 
 
 # ==================================================
-# AVATAR STYLES
+# MODEL AND AVATAR STYLES
 # ==================================================
 
 MODEL_ID = "Lykon/dreamshaper-8"
 
 AVATAR_STYLES = {
     "3D Cartoon": (
-        "3D cartoon avatar, stylized character, smooth detailed rendering, "
-        "expressive eyes, attractive colors, polished 3D artwork"
+        "3D cartoon character portrait, stylized 3D face, "
+        "expressive eyes, smooth detailed rendering, "
+        "vibrant colors, polished animated movie character artwork"
     ),
     "Anime": (
-        "beautiful anime portrait, detailed anime illustration, "
-        "clean line art, expressive eyes, vibrant colors"
+        "high quality anime portrait illustration, "
+        "beautiful anime character, clean line art, "
+        "expressive illustrated eyes, detailed anime shading"
     ),
     "Digital Art": (
-        "high quality digital art portrait, professional digital painting, "
-        "detailed face, beautiful lighting, refined artistic finish"
+        "high quality digital painting portrait, "
+        "artistic brushwork, detailed face, "
+        "beautiful color grading, refined digital illustration"
     ),
     "Professional": (
-        "professional illustrated profile portrait, elegant appearance, "
-        "clean background, soft studio lighting, polished digital artwork"
+        "professional illustrated headshot, elegant appearance, "
+        "polished digital portrait, subtle artistic rendering, "
+        "clean background, soft studio lighting"
     ),
     "Fantasy": (
-        "fantasy character portrait, magical atmosphere, detailed artistic face, "
-        "cinematic lighting, elegant fantasy digital painting"
+        "fantasy character portrait, magical atmosphere, "
+        "beautiful fantasy illustration, cinematic lighting, "
+        "intricate artistic details, enchanting colors"
     ),
 }
 
 NEGATIVE_PROMPT = (
-    "black image, completely dark image, blank image, empty image, "
-    "low quality, blurry, distorted face, deformed eyes, extra eyes, "
-    "duplicate face, poorly drawn face, artifacts, text, watermark"
+    "completely black image, blank image, empty image, "
+    "underexposed, extremely dark, blurry, low quality, "
+    "deformed face, distorted eyes, extra eyes, "
+    "duplicate face, malformed features, disfigured, "
+    "bad anatomy, artifacts, text, watermark"
 )
 
 
 # ==================================================
-# SESSION STATE AND HISTORY FIX
+# SESSION STATE
 # ==================================================
-
-if "avatar_history" not in st.session_state:
-    st.session_state.avatar_history = []
 
 if "generated_avatar" not in st.session_state:
     st.session_state.generated_avatar = None
 
-if "source_photo" not in st.session_state:
-    st.session_state.source_photo = None
+if "avatar_history" not in st.session_state:
+    st.session_state.avatar_history = []
 
-if "generation_id" not in st.session_state:
-    st.session_state.generation_id = 0
+if "photo_signature" not in st.session_state:
+    st.session_state.photo_signature = None
+
+if "last_style" not in st.session_state:
+    st.session_state.last_style = None
+
+if "last_strength" not in st.session_state:
+    st.session_state.last_strength = None
+
+if "last_steps" not in st.session_state:
+    st.session_state.last_steps = None
+
+if "last_seed" not in st.session_state:
+    st.session_state.last_seed = None
+
+
+def reset_avatar():
+    st.session_state.generated_avatar = None
+    st.session_state.photo_signature = None
+    st.session_state.avatar_history = []
 
 
 def normalize_history():
-    """Add missing fields to older history entries."""
-
-    normalized = []
+    valid_entries = []
 
     for item in st.session_state.avatar_history:
         if not isinstance(item, dict):
             continue
 
-        # Skip invalid entries without an image.
         if not isinstance(item.get("image"), Image.Image):
             continue
 
         item.setdefault("style", "AI Avatar")
         item.setdefault("created", "Previous generation")
 
-        normalized.append(item)
+        valid_entries.append(item)
 
-    st.session_state.avatar_history = normalized[:5]
+    st.session_state.avatar_history = valid_entries[:5]
 
 
 normalize_history()
 
 
-def reset_previous_avatar():
-    """Clear the previous result when a new photo is uploaded."""
-
-    st.session_state.generated_avatar = None
-    st.session_state.source_photo = None
-
-
 # ==================================================
-# LOAD AI MODEL
+# LOAD MODEL ONLY ONCE
 # ==================================================
 
 @st.cache_resource(show_spinner=False)
 def load_model():
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    dtype = torch.float16 if device == "cuda" else torch.float32
+    if device == "cuda":
+        dtype = torch.float16
+    else:
+        dtype = torch.float32
+        torch.set_num_threads(2)
 
     pipe = StableDiffusionImg2ImgPipeline.from_pretrained(
         MODEL_ID,
@@ -218,10 +233,46 @@ def load_model():
     pipe.enable_vae_slicing()
     pipe.set_progress_bar_config(disable=True)
 
-    # Keep VAE and pipeline precision consistent.
-    # Do not force the VAE to float32 separately here.
-
     return pipe, device
+
+
+# ==================================================
+# PREPARE INPUT PHOTO
+# ==================================================
+
+def prepare_photo(image):
+    image = ImageOps.exif_transpose(image)
+    image = image.convert("RGB")
+
+    image = ImageOps.fit(
+        image,
+        (512, 512),
+        method=Image.Resampling.LANCZOS,
+        centering=(0.5, 0.5),
+    )
+
+    return image
+
+
+# ==================================================
+# CHECK IMAGE QUALITY
+# ==================================================
+
+def inspect_image(image):
+    grayscale = image.convert("L")
+    stats = ImageStat.Stat(grayscale)
+
+    mean_brightness = stats.mean[0]
+    brightness_variation = stats.stddev[0]
+
+    if mean_brightness < 8 or brightness_variation < 1:
+        return False, (
+            "The generated image is nearly black or almost uniform. "
+            "The model returned an invalid-looking image. "
+            "Please try again and check the deployment logs."
+        )
+
+    return True, "Image passed the basic brightness check."
 
 
 # ==================================================
@@ -258,13 +309,14 @@ with st.sidebar:
     st.markdown("### How to Use")
 
     st.write("1. Upload a clear photo.")
-    st.write("2. Select an avatar style.")
+    st.write("2. Choose an avatar style.")
     st.write("3. Adjust transformation strength.")
     st.write("4. Generate your avatar.")
-    st.write("5. Download your result.")
+    st.write("5. Download the result.")
 
     st.info(
-        "AI generation may take several minutes on CPU-only hosting."
+        "First-time model loading and CPU generation can take several "
+        "minutes. Keep this page open while generating."
     )
 
 
@@ -274,6 +326,8 @@ with st.sidebar:
 
 left_col, right_col = st.columns([1, 1], gap="large")
 
+original_image = None
+
 with left_col:
     st.markdown("## 📷 Your Photo")
 
@@ -281,18 +335,14 @@ with left_col:
         "Upload a JPG, JPEG, or PNG image",
         type=["jpg", "jpeg", "png"],
         key="avatar_photo_uploader",
-        on_change=reset_previous_avatar,
+        on_change=reset_avatar,
     )
-
-    original_image = None
 
     if uploaded_file is not None:
         try:
             original_image = Image.open(uploaded_file)
             original_image = ImageOps.exif_transpose(original_image)
             original_image = original_image.convert("RGB")
-
-            st.session_state.source_photo = original_image.copy()
 
             st.image(
                 original_image,
@@ -307,6 +357,7 @@ with left_col:
 
         except Exception as exc:
             st.error(f"Could not open the uploaded image: {exc}")
+            original_image = None
 
 with right_col:
     st.markdown("## 🪄 Customize Avatar")
@@ -320,9 +371,12 @@ with right_col:
         "Transformation Strength",
         min_value=0.35,
         max_value=0.75,
-        value=0.55,
+        value=0.60,
         step=0.05,
-        help="Higher values allow more artistic changes.",
+        help=(
+            "Higher values produce greater artistic changes, "
+            "but may change the person's facial features."
+        ),
     )
 
     steps = st.slider(
@@ -345,7 +399,10 @@ with right_col:
         """
         <div class="panel">
             <strong>Personalize your result</strong>
-            <p>Select a style and generate an artistic portrait from your photo.</p>
+            <p>
+                Create an artistic portrait from your photo using
+                the selected AI style.
+            </p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -364,32 +421,27 @@ with right_col:
 
 if generate_button:
     if original_image is None:
-        st.warning("Please upload a photo before generating your avatar.")
+        st.warning("Please upload a photo before generating an avatar.")
 
     else:
         try:
-            st.session_state.generated_avatar = None
-
             with st.spinner(
-                "Loading the AI model and generating your avatar. "
+                "Loading the AI model and creating your avatar. "
                 "Please wait..."
             ):
                 pipe, device = load_model()
 
-                input_image = ImageOps.fit(
-                    original_image,
-                    (512, 512),
-                    method=Image.Resampling.LANCZOS,
-                    centering=(0.5, 0.5),
-                ).convert("RGB")
+                input_image = prepare_photo(original_image)
 
                 prompt = (
                     f"{AVATAR_STYLES[selected_style]}, "
-                    "portrait of the person in the reference photo, "
-                    "recognizable facial features, detailed face, "
-                    "well-lit face, bright soft lighting, "
-                    "clear visible eyes, high quality, "
-                    "balanced exposure, clean composition"
+                    "artistic transformation of the person in the reference "
+                    "photo, preserve the person's recognizable identity, "
+                    "similar face shape, similar hairstyle, similar skin tone, "
+                    "single person, centered head and shoulders portrait, "
+                    "clear facial features, detailed eyes, "
+                    "balanced exposure, bright soft lighting, "
+                    "beautiful colors, high quality artwork"
                 )
 
                 generator = torch.Generator(
@@ -402,30 +454,27 @@ if generate_button:
                         negative_prompt=NEGATIVE_PROMPT,
                         image=input_image,
                         strength=float(strength),
-                        guidance_scale=6.5,
+                        guidance_scale=7.0,
                         num_inference_steps=int(steps),
                         generator=generator,
                     )
 
-                generated_image = result.images[0].convert("RGB")
-
-                # Check for an almost-black image.
-                grayscale = generated_image.convert("L")
-                brightness = sum(grayscale.getdata()) / (
-                    generated_image.width * generated_image.height
-                )
-
-                if brightness < 5:
-                    st.error(
-                        "The model generated an almost-black image. "
-                        "The generation steps completed, but the output "
-                        "appears invalid. Check the model, VAE precision, "
-                        "package versions, and deployment resources."
+                if not result.images:
+                    raise RuntimeError(
+                        "The model completed without returning an image."
                     )
 
+                generated_image = result.images[0].convert("RGB")
+
+                is_valid, validation_message = inspect_image(
+                    generated_image
+                )
+
+                if not is_valid:
+                    st.error(validation_message)
                     st.image(
                         generated_image,
-                        caption="Model output for troubleshooting",
+                        caption="Invalid model output",
                         use_container_width=True,
                     )
 
@@ -438,28 +487,38 @@ if generate_button:
                         generated_image.copy()
                     )
 
-                    st.session_state.generation_id += 1
-
-                    new_entry = {
-                        "image": generated_image.copy(),
-                        "style": selected_style,
-                        "created": created_time,
-                    }
+                    st.session_state.last_style = selected_style
+                    st.session_state.last_strength = float(strength)
+                    st.session_state.last_steps = int(steps)
+                    st.session_state.last_seed = int(seed)
 
                     st.session_state.avatar_history.insert(
                         0,
-                        new_entry,
+                        {
+                            "image": generated_image.copy(),
+                            "style": selected_style,
+                            "created": created_time,
+                        },
                     )
 
                     st.session_state.avatar_history = (
                         st.session_state.avatar_history[:5]
                     )
 
-                    st.success("Your avatar has been generated!")
+                    st.success("Your AI avatar has been generated!")
+
+        except torch.cuda.OutOfMemoryError:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            st.error(
+                "The AI model ran out of GPU memory. Try fewer steps "
+                "or use a smaller model configuration."
+            )
 
         except Exception as exc:
             st.error("Avatar generation failed.")
-            st.exception(exc)
+            st.code(f"{type(exc).__name__}: {exc}")
 
 
 # ==================================================
@@ -496,9 +555,10 @@ if generated_avatar is not None:
             use_container_width=True,
         )
 
-        st.write(f"**Style:** {selected_style}")
-        st.write(f"**Strength:** {strength}")
-        st.write(f"**Generation Steps:** {steps}")
+        st.write(f"**Style:** {st.session_state.last_style}")
+        st.write(f"**Strength:** {st.session_state.last_strength}")
+        st.write(f"**Generation Steps:** {st.session_state.last_steps}")
+        st.write(f"**Seed:** {st.session_state.last_seed}")
 
 else:
     st.info(
@@ -519,7 +579,6 @@ if st.session_state.avatar_history:
 
     for index, item in enumerate(st.session_state.avatar_history):
         with history_cols[index % len(history_cols)]:
-            # Use .get() so missing keys never cause KeyError.
             style_name = item.get("style", "AI Avatar")
             created_time = item.get("created", "Previous generation")
             history_image = item.get("image")
